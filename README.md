@@ -19,7 +19,7 @@ A professional web application for analyzing mass spectrometry data, calculating
    ```
 3. Run the app:
    ```bash
-   streamlit run app.py
+   python -m streamlit run app.py
    ```
 
 ## Deployment

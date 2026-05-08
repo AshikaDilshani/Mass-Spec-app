@@ -108,7 +108,7 @@ def calculate_saturation_cap(df, time_col, val_col, weight, flow_rate_sccm, pres
     y = df_sorted[val_col][mask].values 
     
     # Area above the curve: integral of (1 - C/C0) dt
-    area = np.trapz(1.0 - y, t)
+    area = np.trapezoid(1.0 - y, t)
     
     R = 8.314
     # Molar flow based on total flow (per user requirements)
@@ -131,7 +131,7 @@ def calculate_area_until_bt(df, time_col, val_col, bt_time):
         return 0
         
     # Numerical integration
-    area = np.trapz(1.0 - y, t)
+    area = np.trapezoid(1.0 - y, t)
     return area
 
 def get_calc_constants():
