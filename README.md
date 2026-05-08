@@ -1,5 +1,7 @@
 # Mass Spectrometry Breakthrough Analysis App
 
+[![GitHub](https://img.shields.io/badge/GitHub-Repository-blue?logo=github)](https://github.com/AshikaDilshani/Mass-Spec-app)
+
 A professional web application for analyzing mass spectrometry data, calculating breakthrough capacities, and generating PDF reports.
 
 ## Features
