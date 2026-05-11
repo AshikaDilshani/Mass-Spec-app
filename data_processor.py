@@ -160,6 +160,41 @@ def calculate_bt_cap(area_s, flow_sccm, weight_g):
     capacity = (area_min * flow_sccm * molar_density * 1000.0) / weight_g
     return capacity
 
+def apply_pbp_correction(t_primary, y_primary, t_lag, y_lag, correction_range=(None, None)):
+    """
+    Applies Point-by-Point (PBP) correction: t_corr = t_primary - t_lag(y_primary).
+    t_primary, y_primary: arrays from the breakthrough curve.
+    t_lag, y_lag: arrays from the lag/blank curve.
+    correction_range: tuple (start_x, end_x) defining the time range in the primary file to correct.
+    """
+    # Ensure arrays are numpy
+    t_primary = np.array(t_primary)
+    y_primary = np.array(y_primary)
+    t_lag = np.array(t_lag)
+    y_lag = np.array(y_lag)
+
+    # Sort lag data by y to use it as the 'x' for interpolation to find t
+    idx = np.argsort(y_lag)
+    y_lag_sorted = y_lag[idx]
+    t_lag_sorted = t_lag[idx]
+    
+    # Interpolate: for each y in primary, find corresponding t in lag curve
+    # np.interp(x_new, x_old, y_old) where x is y_lag and y is t_lag
+    t_to_subtract = np.interp(y_primary, y_lag_sorted, t_lag_sorted, left=t_lag_sorted[0], right=t_lag_sorted[-1])
+    
+    t_corr = np.copy(t_primary)
+    
+    # Apply range mask
+    mask = np.ones_like(t_primary, dtype=bool)
+    if correction_range[0] is not None:
+        mask &= (t_primary >= correction_range[0])
+    if correction_range[1] is not None:
+        mask &= (t_primary <= correction_range[1])
+        
+    t_corr[mask] = t_primary[mask] - t_to_subtract[mask]
+    
+    return t_corr
+
 def fit_data(x, y, model_type='Polynomial', degree=2):
     """
     Fits data and returns (y_fit, report_dict, error_msg)
