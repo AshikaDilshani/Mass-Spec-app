@@ -57,3 +57,23 @@ def test_reads_dat_and_valve_time():
         f'"2026-09-22","11:01:{s:02d}","{2.99 if s < 41 else 2.70}","1.16"' for s in range(20, 60))
     assert valve_time(log.encode(), clock) == pytest.approx(6)
     assert valve_time(log.replace("09-22", "09-23").encode(), clock) is None   # right time, wrong day
+
+
+@pytest.mark.parametrize("width", [3, 15, 45])
+def test_front_range_contains_the_true_front(width):
+    e = lc.response_from_step(T, lc.outlet_model(T, 85, 95))
+    true = lc.outlet_model(T, 104, width)
+    y = e.apply(true) + np.random.default_rng(1).normal(0, .004, len(T))
+    r = lc.front_range(lc.correct(T, y, e), e)
+    assert r.widths[0] <= width + 1 and r.widths[1] >= width - 1
+    assert r.fronts[0] - 1.5 <= 104 <= r.fronts[1] + 1.5
+    assert (true[:len(r.t)] >= r.low - .06).all() and (true[:len(r.t)] <= r.high + .06).all()
+    assert any(not row["accepted"] for row in r.table)          # wide fronts are ruled out
+
+
+def test_point_by_point():
+    lag, bed = lc.outlet_model(T, 85, 95), lc.outlet_model(T, 189, 95)
+    t, c = lc.point_by_point(T, bed, T, lag)
+    assert len(t) == 99 and np.allclose(t, 104, atol=.5) and lc.runs_backwards(t) < 1
+    t, _ = lc.point_by_point(T, lc.outlet_model(T, 189, 60), T, lag)      # sharper than the lag curve
+    assert lc.runs_backwards(t) > 20

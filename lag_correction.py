@@ -188,6 +188,8 @@ class Correction:
     rmse: float
     width_resolved: bool         # False: the bed front is sharper than the analyser can show
     blank_ok: bool
+    tail: float = 0.0            # fraction arriving slowly behind the front, and its time constant
+    tau: float = 60.0
 
     def time_at(self, level: float) -> float:
         return crossing_time(self.t, isotonic(self.outlet), level)
@@ -215,7 +217,88 @@ def correct(t, c, response: Response, t_end: Optional[float] = None,
     out = outlet_model(g, *best.x)
     rmse = float(np.sqrt(np.mean(best.fun ** 2)))
     return Correction(g, y, out, response.apply(out), float(best.x[0]), float(best.x[1]), rmse,
-                      bool(best.x[1] > 0.3 * response.sd), rmse <= max_rmse)
+                      bool(best.x[1] > 0.3 * response.sd), rmse <= max_rmse,
+                      float(best.x[2]), float(best.x[3]))
+
+
+@dataclass
+class FrontRange:
+    """Bed fronts that explain the data about equally well."""
+    t: np.ndarray
+    low: np.ndarray              # lowest and highest C/C0 at each time, over accepted fronts
+    high: np.ndarray
+    middle: np.ndarray           # an accepted front of intermediate width, for drawing
+    middle_refit: np.ndarray
+    limit: float                 # largest RMSE accepted
+    table: List[dict]            # one row per width tried
+    widths: Tuple[float, float]
+    fronts: Tuple[float, float]
+    t_stars: Tuple[float, float]
+    t5: Tuple[float, float]      # time at which the outlet reaches 5 %
+    area5: Tuple[float, float]   # area above the curve up to that time
+    middle_params: Tuple[float, float, float, float]   # front time, width, tail, tau of *middle*
+
+
+# A front is accepted when its misfit is at most 25 % above the best one, or 0.002 above
+# it for very clean data. This is a convention, not a statistical confidence interval:
+# the misfit comes mostly from the blank not matching the run exactly, not from noise.
+ACCEPT_FACTOR, ACCEPT_FLOOR = 1.25, 0.002
+
+
+def front_range(res: Correction, response: Response) -> FrontRange:
+    """Refit the front at a series of fixed widths and keep those that fit about as
+    well as the best one."""
+    limit = max(res.rmse * ACCEPT_FACTOR, res.rmse + ACCEPT_FLOOR)
+    g, y = res.t, res.measured
+
+    def at_width(w):
+        r = least_squares(lambda p: response.apply(outlet_model(g, p[0], w, p[1], p[2])) - y,
+                          [res.front, 0.03, 60.0], x_scale=[10, 0.1, 50],
+                          bounds=([0, 0, 10], [g[-1], 0.4, 300]))
+        return outlet_model(g, r.x[0], w, r.x[1], r.x[2]), float(r.x[0]), float(np.sqrt(np.mean(r.fun ** 2))), float(r.x[1]), float(r.x[2])
+
+    fits = {res.width: (res.outlet, res.front, res.rmse, res.tail, res.tau)}
+    steps = [1, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100, 130, 160, 200]
+    for w in [s for s in steps if s < res.width - 0.5][::-1]:          # outwards from the best width
+        fits[float(w)] = at_width(w)
+        if fits[float(w)][2] > limit:
+            break
+    for w in [s for s in steps if s > res.width + 0.5]:
+        fits[float(w)] = at_width(w)
+        if fits[float(w)][2] > limit:
+            break
+    ok = sorted(w for w, f in fits.items() if f[2] <= limit)
+    curves = np.array([fits[w][0] for w in ok])
+    target = 0.5 * (ok[0] + ok[-1])
+    mid_w = min(ok, key=lambda w: abs(w - target))
+    mid = fits[mid_w][0]
+    t_stars = [float(np.trapezoid(1 - c, g)) for c in curves]
+    fronts = [fits[w][1] for w in ok]
+    t5 = [crossing_time(g, isotonic(c), 0.05) for c in curves]
+    area5 = [float(np.trapezoid((1 - c)[g <= tb], g[g <= tb])) for c, tb in zip(curves, t5)]
+    table = [{"width": w, "front": fits[w][1], "rmse": fits[w][2], "accepted": w in ok} for w in sorted(fits)]
+    return FrontRange(g, curves.min(0), curves.max(0), mid, response.apply(mid), limit, table,
+                      (ok[0], ok[-1]), (min(fronts), max(fronts)), (min(t_stars), max(t_stars)),
+                      (min(t5), max(t5)), (min(area5), max(area5)),
+                      (fits[mid_w][1], mid_w, fits[mid_w][3], fits[mid_w][4]))
+
+
+# --------------------------------------------------------------------------- simpler corrections
+def point_by_point(t, c, t_lag, c_lag, levels=None) -> Tuple[np.ndarray, np.ndarray]:
+    """(corrected time, C/C0): at each level, time of the run minus time of the lag
+    curve. Limited to 1-99 %, because on the flat ends the time of a level is only
+    noise. The corrected time can run backwards; that is a flaw of the method."""
+    levels = np.arange(1, 100) / 100 if levels is None else np.asarray(levels, float)
+    ci, li = isotonic(c), isotonic(c_lag)
+    tt = np.array([crossing_time(np.asarray(t), ci, v) - crossing_time(np.asarray(t_lag), li, v) for v in levels])
+    k = np.isfinite(tt)
+    return tt[k], levels[k]
+
+
+def runs_backwards(times) -> float:
+    """Largest step back in time along a corrected curve, in seconds."""
+    times = np.asarray(times, float)
+    return float(np.max(np.maximum.accumulate(times) - times))
 
 
 # --------------------------------------------------------------------------- capacity
