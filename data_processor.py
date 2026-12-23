@@ -21,19 +21,6 @@ def parse_dat_file(file_content):
     amu_columns = [col for col in df.columns if "_amu_" in col]
     return df, amu_columns
 
-def normalize_by_range(df, col, start_t, end_t):
-    """Calculates C0 as the average signal in [start_t, end_t] and normalizes."""
-    # Column 0 is assume to be the time column
-    time_col = df.columns[0]
-    plateau_data = df[(df[time_col] >= start_t) & (df[time_col] <= end_t)][col]
-    c0 = plateau_data.mean() if not plateau_data.empty else df[col].max()
-    if c0 == 0: return df[col]
-    return df[col] / c0
-
-def apply_dead_volume_correction(df, time_col, shift_val=0.0):
-    """Corrects time for dead volume using a direct user shift."""
-    return df[time_col] - shift_val
-
 # --- Fitting Models ---
 def thomas_model(t, k_th, q0m_c0q):
     """Thomas Model: C/C0 = 1 / (1 + exp(a - b*t))"""
@@ -81,84 +68,6 @@ def richardson_model(t, a, k, xc, d):
     # Standard protection for power operations
     base = np.maximum(base, 1e-15)
     return np.power(base, exponent)
-
-# --- Capacity Calculations ---
-def calculate_capacity(weight, flow_rate_sccm, time_s, pressure_pa=101325, temp_k=298.15):
-    """Calculates breakthrough capacity in mmol/g using simple point method."""
-    R = 8.314  # J/(mol·K)
-    # Total molar flow (mol/s) = (SCCM * 1e-6 / 60) * (P / RT)
-    # Note: SCCM is defined at 0C (273.15K) or 25C (298.15K) depending on standard.
-    # User provided 298.15K as T, so we use that for molar volume conversion.
-    molar_flow = (flow_rate_sccm * 1e-6 / 60.0) * (pressure_pa / (R * temp_k))
-    mmol_adsorbed = molar_flow * time_s * 1000.0
-    return mmol_adsorbed / weight if weight > 0 else 0
-
-def calculate_saturation_cap(df, time_col, val_col, weight, flow_rate_sccm, pressure_pa=101325, temp_k=298.15):
-    """Calculates saturation capacity in mmol/g using area above the curve integration."""
-    if df.empty or weight <= 0:
-        return 0, 0
-    
-    # Sort by time
-    df_sorted = df.sort_values(by=time_col)
-
-    # Area above the curve: integral of (1 - C/C0) dt
-    # Filter for time >= 0 (corrected axis) to ignore dead volume/pre-experiment noise
-    mask = df_sorted[time_col] >= 0
-    t = df_sorted[time_col][mask].values
-    y = df_sorted[val_col][mask].values 
-    
-    # Area above the curve: integral of (1 - C/C0) dt
-    area = np.trapezoid(1.0 - y, t)
-    
-    R = 8.314
-    # Molar flow based on total flow (per user requirements)
-    total_molar_flow = (flow_rate_sccm * 1e-6 / 60.0) * (pressure_pa / (R * temp_k))
-    
-    saturation_mmol_g = (total_molar_flow * area * 1000.0) / weight
-    return saturation_mmol_g, area
-
-def calculate_area_until_bt(df, time_col, val_col, bt_time):
-    """Calculates the integral of (1 - C/C0) dt from 0 to bt_time."""
-    if df.empty:
-        return 0
-    df_sorted = df.sort_values(by=time_col)
-    # Mask for data between 0 and breakthrough time (Corrected Axis)
-    mask = (df_sorted[time_col] >= 0) & (df_sorted[time_col] <= bt_time)
-    t = df_sorted[time_col][mask].values
-    y = df_sorted[val_col][mask].values
-    
-    if len(t) < 2:
-        return 0
-        
-    # Numerical integration
-    area = np.trapezoid(1.0 - y, t)
-    return area
-
-def get_calc_constants():
-    """Returns the constants used in the user capacity formula."""
-    P = 101325  # Pa
-    R = 8.314   # J/(mol·K)
-    T = 298.15  # K
-    # Molar density in mol/cm3
-    molar_density = P / (1000000 * R * T)
-    return P, R, T, molar_density
-
-def calculate_bt_cap(area_s, flow_sccm, weight_g):
-    """
-    Implements the specialized capacity formula exactly:
-    Capacity = (Area_min * Flow_sccm * Density_mol_cm3 * 1000) / Weight
-    
-    Note: No concentration factor is used, per user requirement.
-    """
-    if weight_g <= 0:
-        return 0
-    
-    _, _, _, molar_density = get_calc_constants()
-    
-    # Area (converted to min) * Flow (cm3/min) * Density (mol/cm3) * 1000 (mmol/mol) / weight (g)
-    area_min = area_s / 60.0
-    capacity = (area_min * flow_sccm * molar_density * 1000.0) / weight_g
-    return capacity
 
 def apply_pbp_correction(t_primary, y_primary, t_lag, y_lag, correction_range=(None, None)):
     """

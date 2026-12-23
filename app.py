@@ -1,528 +1,348 @@
-import streamlit as st
-import pandas as pd
+"""Breakthrough curve lag correction: upload a run, choose the lag source, read the capacity.
+
+    python -m streamlit run app.py
+"""
+import io
+
 import numpy as np
+import pandas as pd
 import plotly.graph_objects as go
-from data_processor import (
-    parse_dat_file, 
-    normalize_by_range, 
-    apply_dead_volume_correction,
-    fit_data,
-    calculate_capacity,
-    calculate_saturation_cap,
-    calculate_area_until_bt,
-    calculate_bt_cap,
-    get_calc_constants,
-    apply_pbp_correction
-)
+import streamlit as st
 
-# Page Setup
-st.set_page_config(page_title="Professional Breakthrough Analyzer", page_icon="📈", layout="wide")
+import lag_correction as lc
+from data_io import read_ms, sheets, valve_time
+from data_processor import apply_pbp_correction, fit_data
 
-# Custom UI Styling
-st.markdown("""
-    <style>
-    /* Professional White Theme */
-    .stApp { background-color: #ffffff; color: #1e293b; }
-    
-    /* Headers and Text */
-    h1, h2, h3, h4 { color: #0f172a !important; font-weight: 700; }
-    p, span, label { color: #334155; }
-    
-    /* Buttons */
-    div.stButton > button { 
-        background-color: #2563eb !important; 
-        color: white !important; 
-        border: none; 
-        border-radius: 8px;
-        transition: all 0.3s ease;
-    }
-    div.stButton > button:hover { 
-        background-color: #1d4ed8 !important; 
-        box-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1);
-        transform: translateY(-1px);
-    }
-    
-    /* Cards/Expanders */
-    div[data-testid="stExpander"] { 
-        background-color: #f8fafc; 
-        border: 1px solid #e2e8f0; 
-        border-radius: 8px; 
-    }
-    
-    /* Sidebar */
-    [data-testid="stSidebar"] { background-color: #f1f5f9; }
-    
-    /* Report Box */
-    .report-box { 
-        border-left: 5px solid #2563eb; 
-        background: #f8fafc; 
-        padding: 20px; 
-        font-family: 'Fira Code', 'Courier New', monospace;
-        border-radius: 0 8px 8px 0;
-        box-shadow: inset 0 2px 4px 0 rgb(0 0 0 / 0.05);
-    }
-    
-    /* Metric Cards Styling */
-    [data-testid="stMetricValue"] { color: #2563eb !important; font-size: 2rem; }
-    
-    /* Selectboxes and Inputs */
-    div[data-baseweb="select"] > div { border-color: #e2e8f0; }
-    </style>
-""", unsafe_allow_html=True)
+INK, GREY, BLUE, ORANGE = "#191919", "#8a8a8a", "#257de0", "#f47230"
+FILES = ["dat", "xlsx", "xlsm"]
+BLANK, PURGE = "Blank run (tube or empty column)", "Helium at the start of this run"
+MODELS = ["Logistic", "5-Point Logistic", "Richards Type 1", "Richardson", "Thomas", "Yoon-Nelson", "Polynomial"]
 
-def main():
-    if "fit_results" not in st.session_state:
-        st.session_state.fit_results = None
-    if "primary_cap_results" not in st.session_state:
-        st.session_state.primary_cap_results = None
-    if "pbp_cap_results" not in st.session_state:
-        st.session_state.pbp_cap_results = None
-    if "pbp_results" not in st.session_state:
-        st.session_state.pbp_results = None
+st.set_page_config(page_title="Breakthrough lag correction", page_icon="📈", layout="wide")
 
-    st.title("🔬 Advanced Mass Spec Data Analysis")
-    st.markdown("---")
 
-    # --- SIDEBAR: Configuration ---
-    st.sidebar.header("📂 Data Source")
-    uploaded_file = st.sidebar.file_uploader("Upload Batch .dat Data", type=["dat"])
+# --------------------------------------------------------------------------- helpers
+@st.cache_data(show_spinner=False)
+def load(name, raw, sheet):
+    return read_ms(name, raw, sheet)
 
-    if uploaded_file:
+
+@st.cache_data(show_spinner="Fitting the bed outlet curve…")
+def run_correction(t, c, rt, rc, is_purge, t_end):
+    e = lc.response_from_step(np.array(rt), np.array(rc))
+    return e, lc.correct(np.array(t), np.array(c), e, t_end=t_end)
+
+
+def chart(title_x="Time (s)", title_y="C/C0", height=440, **kw):
+    f = go.Figure()
+    f.update_layout(template="plotly_white", height=height, hovermode="x unified", margin=dict(t=30, b=10),
+                    legend=dict(orientation="h", y=1.08, x=0), xaxis_title=title_x, yaxis_title=title_y, **kw)
+    return f
+
+
+def line(f, x, y, name, color, dash=None, width=2):
+    f.add_trace(go.Scatter(x=x, y=y, name=name, mode="lines", line=dict(color=color, dash=dash, width=width),
+                           hovertemplate="%{y:.3f}"))
+
+
+def pick(where, label, key):
+    """File, sheet and valve inputs for one run -> (table, signals, clock, id) or None."""
+    up = where.file_uploader(label, type=FILES, key=key)
+    if up is None:
+        return None
+    raw = up.getvalue()
+    names = sheets(up.name, raw)
+    sheet = where.selectbox("Sheet", names, key=f"{key}_sheet") if len(names) > 1 else (names[0] if names else None)
+    df, sig, clock = load(up.name, raw, sheet)
+    return df, sig, clock, f"{up.name}|{len(raw)}|{sheet}", up.name
+
+
+def valve_input(where, key, run):
+    """Valve opening, from the PSA log when there is one, otherwise typed in."""
+    _, _, clock, rid, _ = run
+    log = where.file_uploader("PSA pressure log (.csv, optional)", type=["csv"], key=f"{key}_psa",
+                              help="Used to find the moment the feed valve opened.")
+    found = None
+    if log is not None:
+        if clock is None:
+            where.warning("This run has no clock time, so the log cannot be matched to it.")
+        else:
+            found = valve_time(log.getvalue(), clock)
+            if found is None:
+                where.warning("No valve opening found near the start of this run. Is it the right log?")
+            else:
+                where.success(f"Valve opened {found:.0f} s after the MS started.")
+    return where.number_input("Feed valve opened at (s after MS start)", value=float(found or 0.0), step=1.0,
+                              key=f"{key}_valve|{rid}|{found}"), found is not None
+
+
+def short(signal):
+    """'16_amu_(Methane_/_CH4)' -> 'CH4'."""
+    return signal.split("_/_")[-1].rstrip(")") if "_/_" in signal else signal
+
+
+def index_of(signals, *words):
+    for w in words:
+        for i, s in enumerate(signals):
+            if w.lower() in s.lower():
+                return i
+    return 0
+
+
+def windows(where, t, y, key):
+    """Baseline and plateau sliders with suggested positions."""
+    b, p = lc.suggest_windows(t, y)
+    lo, hi = float(t[0]), float(t[-1])
+    b = where.slider("Baseline: just before the front (s)", lo, hi, b, key=f"{key}_b")
+    p = where.slider("Plateau: feed level reached (s)", lo, hi, p, key=f"{key}_p")
+    return b, p
+
+
+def shade(f, b, p):
+    f.add_vrect(*b, fillcolor=GREY, opacity=.15, line_width=0, annotation_text="baseline", annotation_position="top left")
+    f.add_vrect(*p, fillcolor=BLUE, opacity=.10, line_width=0, annotation_text="plateau", annotation_position="top left")
+
+
+# --------------------------------------------------------------------------- page
+st.title("Breakthrough lag correction")
+side = st.sidebar
+side.header("1. Bed run")
+bed = None
+try:
+    bed = pick(side, "MS file of the breakthrough run", "bed")
+except Exception as exc:  # noqa: BLE001 - shown to the user
+    side.error(f"Could not read this file: {exc}")
+if bed is None:
+    st.info("Upload the MS file of a breakthrough run in the sidebar to start (.dat or .xlsx).")
+    st.markdown("""
+**What you need**
+1. The breakthrough run, uncorrected.
+2. A lag source: a blank run on the *same* setup, pressure and flow, or a run whose bed was filled with helium.
+3. If you have them, the PSA pressure logs. They give the moment the feed valve opened.
+4. For capacity: flow, feed fraction and adsorbent mass.
+""")
+    st.stop()
+
+df, signals, _, bed_id, bed_name = bed
+gas = side.selectbox("Gas", signals, index=index_of(signals, "16_amu", "ch4", "44_amu", "co2"), format_func=lambda s: s.replace("_", " "),
+                    key=f"gas|{bed_id}")
+
+side.header("2. Lag source")
+mode = side.radio("Where the lag comes from", [BLANK, PURGE], label_visibility="collapsed")
+blank = None
+bed_valve = 0.0
+if mode == BLANK:
+    try:
+        bed_valve, _ = valve_input(side, "bed", bed)
+        side.divider()
+        blank = pick(side, "MS file of the blank run", "blank")
+        if blank:
+            blank_valve, _ = valve_input(side, "blank", blank)
+            words = [gas] + ([w for w in ("CH4", "H2", "CO2", "N2") if w.lower() in gas.lower()][:1])
+            blank_gas = side.selectbox("Gas in the blank", blank[1], index=index_of(blank[1], *words),
+                                       key=f"bgas|{blank[3]}|{gas}")
+    except Exception as exc:  # noqa: BLE001
+        blank = None
+        side.error(f"Could not read this file: {exc}")
+
+t_raw, y_raw = df["time_s"].to_numpy(), df[gas].to_numpy()
+tab_data, tab_lag, tab_cap, tab_fit, tab_out = st.tabs(
+    ["Data", "Lag correction", "Capacity", "Curve models", "Export"])
+
+# ---- Data
+with tab_data:
+    st.subheader("Bed run")
+    b_win, p_win = windows(st, t_raw, y_raw, f"bed|{bed_id}|{gas}")
+    f = chart("Time from MS start (s)", "MS signal (A)")
+    line(f, t_raw, y_raw, gas, BLUE)
+    f.update_traces(hovertemplate="%{y:.3e}")
+    shade(f, b_win, p_win)
+    st.plotly_chart(f, width="stretch", key="bed_raw")
+    try:
+        c_raw = lc.normalise(t_raw, y_raw, b_win, p_win)
+    except ValueError as exc:
+        st.error(str(exc))
+        st.stop()
+    overshoot = float(np.percentile(lc.smooth(t_raw, c_raw)[t_raw <= p_win[1]], 99.5)) > 1.08
+    k = (t_raw <= p_win[1]) & (t_raw >= bed_valve)
+    t_bed, c_bed = t_raw[k] - bed_valve, c_raw[k]
+
+    step = None
+    if mode == BLANK and blank:
+        st.subheader("Blank run")
+        tb, yb = blank[0]["time_s"].to_numpy(), blank[0][blank_gas].to_numpy()
+        bb, bp = windows(st, tb, yb, f"blank|{blank[3]}|{blank_gas}")
+        f = chart("Time from MS start (s)", "MS signal (A)", 340)
+        line(f, tb, yb, blank_gas, ORANGE)
+        f.update_traces(hovertemplate="%{y:.3e}")
+        shade(f, bb, bp)
+        st.plotly_chart(f, width="stretch", key="blank_raw")
         try:
-            # 1. Parsing
-            content = uploaded_file.getvalue().decode("utf-8")
-            df_raw, amu_cols = parse_dat_file(content)
-            time_raw_col = df_raw.columns[0]
-            
-            # --- Sidebar: Correction & Normalization ---
-            st.sidebar.markdown("### 🛠️ Corrections")
-            time_shift = st.sidebar.number_input("Time Shift (s)", value=0.0, step=1.0, help="Value to subtract from Time Relative")
-            
-            st.sidebar.markdown("### 🧪 Normalization")
-            max_t = float(df_raw[time_raw_col].max())
-            c0_range = st.sidebar.slider(
-                "Primary C0 Plateau Range (s)", 0.0, max_t, (max_t*0.9, max_t),
-                help="Select range to calculate feed concentration (C0) for the primary file"
-            )
+            cb = lc.normalise(tb, yb, bb, bp)
+            kb = (tb <= bp[1]) & (tb >= blank_valve)
+            step = (tb[kb] - blank_valve, cb[kb])
+        except ValueError as exc:
+            st.error(str(exc))
+    elif mode == PURGE:
+        st.subheader("Helium pushed out of the bed")
+        he_i = next((s for s in signals if "4_amu_(he" in s.lower() or s.lower().startswith("he")), None)
+        front5 = lc.crossing_time(t_raw, lc.isotonic(c_raw), .05)
+        guess = lc.suggest_purge_windows(t_raw, df[he_i].to_numpy(), front5 - 5) if he_i else None
+        if guess is None:
+            st.error("This run shows no clear helium step before the front, so it cannot supply its own lag. "
+                     "Use a blank run instead.")
+        else:
+            th, yh = t_raw, df[he_i].to_numpy()
+            lo, hi = float(th[0]), float(front5)
+            hb = st.slider("Helium before the step (s)", lo, hi, guess[0], key=f"heb|{bed_id}")
+            hp = st.slider("Helium after the step, before other gases dilute it (s)", lo, hi, guess[1], key=f"hep|{bed_id}")
+            f = chart("Time from MS start (s)", "MS signal (A)", 340)
+            line(f, th[th <= front5], yh[th <= front5], he_i, ORANGE)
+            f.update_traces(hovertemplate="%{y:.3e}")
+            shade(f, hb, hp)
+            st.plotly_chart(f, width="stretch", key="he_raw")
+            try:
+                s = lc.normalise(th, yh, hb, hp)
+                s[th < hb[1]], s[th > hp[1]] = 0.0, 1.0
+                step = (th, s)
+            except ValueError as exc:
+                st.error(str(exc))
 
-            # --- DATA PROCESSING ---
-            df = df_raw.copy()
-            # Apply Initial Time Shift (Dead Volume)
-            df[time_raw_col] = apply_dead_volume_correction(df, time_raw_col, time_shift)
-            
-            # Placeholder for final plotting time column
-            plot_time_col = time_raw_col
-
-            # --- MAIN SECTION 1: VISUALIZATION ---
-            st.header("1. Experimental Results")
-            selected_amus = st.multiselect("Select up to 5 AMUs to plot", options=amu_cols, max_selections=5)
-
-            if not selected_amus:
-                st.info("💡 Please select at least one AMU from the menu above to visualize.")
-                return
-
-            # Main Chart Trace Generation
-            main_fig = go.Figure()
-            for amu in selected_amus:
-                df[f"{amu}_norm"] = normalize_by_range(df, amu, c0_range[0] - time_shift, c0_range[1] - time_shift)
-                main_fig.add_trace(go.Scatter(
-                    x=df[time_raw_col], y=df[f"{amu}_norm"],
-                    name=f"{amu} (Normalized)", mode='lines'
-                ))
-            
-
-            main_fig.update_layout(
-                template="plotly_white", height=500,
-                xaxis_title="Corrected Time (s)", yaxis_title="C/C0",
-                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
-            )
-            st.plotly_chart(main_fig, use_container_width=True)
-
-            # --- MAIN SECTION 2: FITTING DASHBOARD ---
-            st.markdown("---")
-            st.header("2. Numerical Fitting Engine")
-            
-            fit_col_l, fit_col_r = st.columns([1, 2])
-            
-            with fit_col_l:
-                st.subheader("Model Config")
-                target_amu = st.selectbox("AMU to Fit", selected_amus)
-                model_choices = ["Logistic", "5-Point Logistic", "Richards Type 1", "Richardson", "Thomas", "Yoon-Nelson", "Polynomial"]
-                model_choice = st.selectbox("Model Type", model_choices)
-                degree = st.number_input("Degree", 1, 6, 3) if model_choice == "Polynomial" else 0
-                
-                # Execute fit automatically based on state or button
-                execute = st.button("🚀 Run Fitting Analysis")
-
-            fit_report = ""
-            if execute:
-                # Fit using primary time axis
-                x_fit = df[time_raw_col].values
-                y_fit, report, error = fit_data(
-                    x_fit, df[f"{target_amu}_norm"].values,
-                    model_type=model_choice, degree=degree
-                )
-                
-                if y_fit is not None:
-                    # Store in session state to persist through other button clicks
-                    st.session_state.fit_results = {
-                        "y_fit": y_fit,
-                        "report": report,
-                        "target_amu": target_amu,
-                        "amu_norm_col": f"{target_amu}_norm",
-                        "x_fit": x_fit  # Primary time axis
-                    }
-                    st.success("Analysis Complete! See results below.")
-                else:
-                    st.error(f"Fitting Failed: {error}")
-            
-            # --- DISPLAY RESULTS & CALCULATOR (PERSISTENT) ---
-            if st.session_state.fit_results:
-                fr = st.session_state.fit_results
-                res_report = fr["report"]
-                
-                # Fitting Chart (Exp + Fit)
-                with fit_col_r:
-                    st.subheader(f"Fit Quality Check: {fr['target_amu']}")
-                    fit_fig = go.Figure()
-                    fit_fig.add_trace(go.Scatter(
-                        x=fr["x_fit"], y=df[fr["amu_norm_col"]],
-                        name="Experimental Data", mode='lines+markers',
-                        marker=dict(size=4, opacity=0.4, color="#94a3b8")
-                    ))
-                    fit_fig.add_trace(go.Scatter(
-                        x=fr["x_fit"], y=fr["y_fit"],
-                        name=f"{res_report['Model']} Model", line=dict(color='#2563eb', width=3)
-                    ))
-                    fit_fig.update_layout(
-                        template="plotly_white", height=450, margin=dict(t=20),
-                        xaxis_title="Corrected Time (s)", yaxis_title="C/C0"
-                    )
-                    st.plotly_chart(fit_fig, use_container_width=True)
-
-                # Report Display
-                st.markdown("#### Analysis Report")
-                report_str = f"MODEL ANALYSIS: {fr['target_amu']}\n" + "="*30 + "\n"
-                report_str += f"Type: {res_report['Model']}\n"
-                report_str += f"Equation: {res_report['Equation']}\n"
-                report_str += f"R-squared: {res_report['R2']:.8f}\n"
-                
-                st.markdown(f"<div class='report-box'><pre>{report_str}</pre></div>", unsafe_allow_html=True)
-                
-                # --- DATA TABLE OF SELECTED GRAPH ---
-                st.subheader(f"📊 Fit Data Points: {fr['target_amu']}")
-                fit_data_table = pd.DataFrame({
-                    "Corrected Time (s)": fr["x_fit"],
-                    "Experimental C/C0": df[fr["amu_norm_col"]],
-                    "Model C/C0": fr["y_fit"]
-                })
-                st.dataframe(fit_data_table, use_container_width=True, height=300)
-                
-                # --- CAPACITY CALCULATOR ---
-                st.markdown("---")
-                st.subheader("🏁 Breakthrough & Saturation Capacity")
-                cap_col1, cap_col2, cap_col3 = st.columns(3)
-                
-                with cap_col1:
-                    weight = st.number_input("Adsorbent Weight (g)", value=1.0, min_value=1e-5, step=0.1, format="%.3f")
-                with cap_col2:
-                    flow = st.number_input("Total Flow Rate (sccm)", value=5.0, step=1.0)
-                
-                # Define default BT time for the input field
-                # If we have a fit, use its inflection point as default
-                fit_default_bt = res_report.get('m', res_report.get('t0', res_report.get('tau', 0.0)))
-                
-                st.markdown("---")
-                st.subheader("⏱️ Breakthrough Point Selection")
-                
-                # It's better to let user pick the time from the CORRECTED axis they see on the plot
-                bt_time_input = st.number_input(
-                    "Breakthrough Time (Corrected Scale, s)", 
-                    value=float(fit_default_bt), 
-                    step=1.0, 
-                    help="Enter the time value from the X-axis of the 'Fit Quality Check' plot where breakthrough occurs."
-                )
-                corrected_bt_time = bt_time_input
-
-                if st.button("🧮 Run Capacity Calculation"):
-                    # Use fr["x_fit"] which contains the corrected time axis used for analysis
-                    temp_df = pd.DataFrame({
-                        "time": fr["x_fit"],
-                        "val": df[fr["amu_norm_col"]]
-                    })
-                    
-                    area_bt = calculate_area_until_bt(temp_df, "time", "val", corrected_bt_time)
-                    user_cap = calculate_bt_cap(area_bt, flow, weight)
-                    sat_cap, total_area = calculate_saturation_cap(
-                        temp_df, "time", "val", weight, flow
-                    )
-                    
-                    st.session_state.primary_cap_results = {
-                        "area_bt": area_bt,
-                        "user_cap": user_cap,
-                        "sat_cap": sat_cap,
-                        "corrected_bt_time": corrected_bt_time,
-                        "flow": flow,
-                        "weight": weight
-                    }
-
-                if st.session_state.primary_cap_results:
-                    pcr = st.session_state.primary_cap_results
-                    area_bt = pcr["area_bt"]
-                    user_cap = pcr["user_cap"]
-                    sat_cap = pcr["sat_cap"]
-                    corrected_bt_time = pcr["corrected_bt_time"]
-                    
-                    # Get constants for info box
-                    P_pa, R_j, T_k, mol_dens = get_calc_constants()
-
-                    # 2. Enhance Plot with Shading for Breakthrough Area
-                    with fit_col_r:
-                        st.info(f"📍 Area Shading: The blue region represents the breakthrough area ({area_bt:.1f} s) calculated from experimental data.")
-                        
-                        temp_df_shade = pd.DataFrame({
-                            "time": fr["x_fit"],
-                            "val": df[fr["amu_norm_col"]]
-                        })
-                        mask = (temp_df_shade["time"] >= 0) & (temp_df_shade["time"] <= corrected_bt_time)
-                        shade_x = temp_df_shade["time"][mask]
-                        shade_y = temp_df_shade["val"][mask]
-
-                        # Boundary line at C/C0 = 1.0
-                        fit_fig.add_trace(go.Scatter(
-                            x=shade_x, y=[1.0] * len(shade_x),
-                            mode='lines', line=dict(width=0),
-                            showlegend=False, hoverinfo='skip'
-                        ))
-                        # Experimental curve with fill up to the boundary
-                        fit_fig.add_trace(go.Scatter(
-                            x=shade_x, y=shade_y,
-                            fill='tonexty', 
-                            fillcolor='rgba(37, 99, 235, 0.25)',
-                            mode='lines', line=dict(width=0),
-                            name='Breakthrough Area',
-                            showlegend=False
-                        ))
-                        
-                        # Dash line at y=1 for reference
-                        fit_fig.add_hline(y=1.0, line_dash="dash", line_color="#94a3b8")
-                        st.plotly_chart(fit_fig, use_container_width=True)
-
-                    res_c1, res_c2 = st.columns(2)
-                    res_c1.metric("Breakthrough Capacity", f"{user_cap:.4f} mmol/g", help=f"Calculated from experimental area until corrected t={corrected_bt_time:.1f}s")
-                    res_c2.metric("Saturation Capacity", f"{sat_cap:.4f} mmol/g", help="Total experimental area above the curve")
-                    
-                    with st.expander("📝 View Equation & Step-by-Step Math"):
-                        st.info(f"""
-                        **Formula**: `(Area_min * Flow_sccm * MolarDensity * 1000) / Weight`
-                        
-                        **Constants Used:**
-                        - Pressure ($P$): `{P_pa}` Pa
-                        - Temperature ($T$): `{T_k}` K
-                        - Gas Constant ($R$): `{R_j}` J/(mol·K)
-                        - Computed Molar Density: `{mol_dens:.8f}` mol/cm³
-                        
-                        **Your Calculation Steps:**
-                        1. **Area until BT**: `{area_bt:.2f}` sec $\\rightarrow$ `{area_bt/60:.4f}` min (until corrected $t={corrected_bt_time:.1f}s$)
-                        2. **Molar Flow**: `({pcr['flow']} sccm / 60) * {mol_dens:.8e} mol/cm³` ...
-                        3. **Final Result**: `{user_cap:.4f}` mmol/g
-                        """)
-
-                st.download_button(
-                    label="📥 Download Fit Report",
-                    data=report_str,
-                    file_name=f"fit_report_{fr['target_amu']}.txt",
-                    mime="text/plain"
-                )
-
-            # --- DATA TABLE ---
-            with st.expander("📊 Processed Data Table"):
-                st.dataframe(df.head(100), use_container_width=True)
-
-            # --- MAIN SECTION 3: PBP CORRECTION (NEW) ---
-            st.markdown("---")
-            st.header("3. Point-by-Point (PBP) Correction")
-            st.info("💡 This section allows you to subtract the system lag time using a blank/lag run file.")
-            
-            pbp_col_l, pbp_col_r = st.columns([1, 2])
-            
-            with pbp_col_l:
-                st.subheader("Lag File Configuration")
-                lag_file = st.file_uploader("Upload Lag/Blank .dat Data", type=["dat"], key="pbp_file_uploader")
-                
-                if lag_file:
-                    try:
-                        lag_content = lag_file.getvalue().decode("utf-8")
-                        df_lag_raw, lag_amu_cols = parse_dat_file(lag_content)
-                        lag_time_raw_col = df_lag_raw.columns[0]
-                        
-                        st.success("✅ Lag file loaded.")
-                        lag_amu_col = st.selectbox("Lag AMU for Correction", lag_amu_cols)
-                        
-                        lag_max_t = float(df_lag_raw[lag_time_raw_col].max())
-                        lag_c0_range = st.slider(
-                            "Lag C0 Plateau (s)", 0.0, lag_max_t, (lag_max_t*0.9, lag_max_t),
-                            help="Range to calculate C0 for the lag file"
-                        )
-                        
-                        # Use target_amu from section 2 if available
-                        pbp_target_amu = st.selectbox("Target AMU to Correct", options=selected_amus, index=selected_amus.index(target_amu) if 'target_amu' in locals() else 0)
-                        
-                        correction_x_range = st.slider(
-                            "Range to Correct (s)", 0.0, max_t, (0.0, max_t),
-                            help="Time range in primary file to apply PBP"
-                        )
-                        
-                        lag_time_shift = st.number_input("Lag Dead Volume Shift (s)", value=0.0, step=1.0)
-                        
-                        # Process Lag Data
-                        df_lag = df_lag_raw.copy()
-                        df_lag[lag_time_raw_col] = apply_dead_volume_correction(df_lag, lag_time_raw_col, lag_time_shift)
-                        df_lag[f"{lag_amu_col}_norm"] = normalize_by_range(df_lag, lag_amu_col, lag_c0_range[0] - lag_time_shift, lag_c0_range[1] - lag_time_shift)
-                        
-                        if st.button("🚀 Apply PBP Correction"):
-                            # Perform Correction
-                            t_pbp = apply_pbp_correction(
-                                df[time_raw_col], df[f"{pbp_target_amu}_norm"],
-                                df_lag[lag_time_raw_col], df_lag[f"{lag_amu_col}_norm"],
-                                correction_range=correction_x_range
-                            )
-                            
-                            st.session_state.pbp_results = {
-                                "t_pbp": t_pbp,
-                                "target_amu": pbp_target_amu,
-                                "lag_amu": lag_amu_col
-                            }
-                    except Exception as e:
-                        st.error(f"PBP Error: {e}")
-
-            if st.session_state.pbp_results:
-                pbp_res = st.session_state.pbp_results
-                
-                with pbp_col_r:
-                    st.subheader("PBP Corrected Curve")
-                    pbp_fig = go.Figure()
-                    # Raw
-                    pbp_fig.add_trace(go.Scatter(
-                        x=df[time_raw_col], y=df[f"{pbp_res['target_amu']}_norm"],
-                        name="Original (Normalized)", line=dict(color='#94a3b8', dash='dot')
-                    ))
-                    # Corrected
-                    pbp_fig.add_trace(go.Scatter(
-                        x=pbp_res["t_pbp"], y=df[f"{pbp_res['target_amu']}_norm"],
-                        name="PBP Corrected", line=dict(color='#2563eb', width=3)
-                    ))
-                    pbp_fig.update_layout(
-                        template="plotly_white", height=450,
-                        xaxis_title="Time (s)", yaxis_title="C/C0"
-                    )
-                    st.plotly_chart(pbp_fig, use_container_width=True)
-
-                # --- PBP CAPACITY ---
-                st.markdown("---")
-                st.subheader("🏁 PBP-Corrected Capacity Calculation")
-                pbp_c1, pbp_c2 = st.columns(2)
-                
-                with pbp_c1:
-                    pbp_bt_time = st.number_input(
-                        "PBP Corrected BT Time (s)", 
-                        value=float(pbp_res["t_pbp"][np.argmin(np.abs(df[f"{pbp_res['target_amu']}_norm"] - 0.05))]), 
-                        step=1.0,
-                        key="pbp_bt_input"
-                    )
-                    
-                if st.button("🧮 Calculate PBP Capacity"):
-                    temp_pbp_df = pd.DataFrame({
-                        "time": pbp_res["t_pbp"],
-                        "val": df[f"{pbp_res['target_amu']}_norm"]
-                    })
-                    
-                    area_bt_pbp = calculate_area_until_bt(temp_pbp_df, "time", "val", pbp_bt_time)
-                    cap_bt_pbp = calculate_bt_cap(area_bt_pbp, flow, weight)
-                    cap_sat_pbp, _ = calculate_saturation_cap(temp_pbp_df, "time", "val", weight, flow)
-                    
-                    st.session_state.pbp_cap_results = {
-                        "cap_bt_pbp": cap_bt_pbp,
-                        "cap_sat_pbp": cap_sat_pbp,
-                        "area_bt_pbp": area_bt_pbp
-                    }
-                    
-                if st.session_state.pbp_cap_results:
-                    pcr_pbp = st.session_state.pbp_cap_results
-                    st.metric("PBP Breakthrough Capacity", f"{pcr_pbp['cap_bt_pbp']:.4f} mmol/g")
-                    st.metric("PBP Saturation Capacity", f"{pcr_pbp['cap_sat_pbp']:.4f} mmol/g")
-                    st.success(f"PBP Area until BT: {pcr_pbp['area_bt_pbp']:.2f} s")
-
-                # --- DOWNLOAD PBP DATA ---
-                pbp_csv_data = pd.DataFrame({
-                    "PBP_Corrected_Time_s": pbp_res["t_pbp"],
-                    "Normalized_Intensity_C_C0": df[f"{pbp_res['target_amu']}_norm"]
-                }).to_csv(index=False).encode('utf-8')
-                
-                st.download_button(
-                    label="📥 Download PBP Corrected Data (CSV)",
-                    data=pbp_csv_data,
-                    file_name=f"pbp_corrected_{pbp_res['target_amu']}.csv",
-                    mime="text/csv",
-                    key="pbp_csv_download"
-                )
-
-            # --- FINAL SUMMARY REPORT ---
-            st.markdown("---")
-            st.header("📋 Complete Analysis Summary")
-            
-            if st.button("📝 Generate Full System Report"):
-                full_report = "FULL BREAKTHROUGH ANALYSIS REPORT\n"
-                full_report += "="*40 + "\n\n"
-                
-                # 1. Primary Analysis
-                full_report += "1. PRIMARY ANALYSIS\n" + "-"*20 + "\n"
-                if st.session_state.fit_results:
-                    fr = st.session_state.fit_results
-                    full_report += f"Target AMU: {fr['target_amu']}\n"
-                    full_report += f"Model: {fr['report']['Model']}\n"
-                    full_report += f"Equation: {fr['report']['Equation']}\n"
-                    full_report += f"R-squared: {fr['report']['R2']:.6f}\n"
-                else:
-                    full_report += "No fitting analysis performed.\n"
-                
-                if st.session_state.primary_cap_results:
-                    pcr = st.session_state.primary_cap_results
-                    full_report += f"Breakthrough Capacity: {pcr['user_cap']:.4f} mmol/g\n"
-                    full_report += f"Saturation Capacity: {pcr['sat_cap']:.4f} mmol/g\n"
-                    full_report += f"BT Time (Corrected): {pcr['corrected_bt_time']:.2f} s\n"
-                else:
-                    full_report += "No primary capacity calculation performed.\n"
-                
-                # 2. PBP Analysis
-                full_report += "\n2. PBP CORRECTION ANALYSIS\n" + "-"*20 + "\n"
-                if st.session_state.pbp_results:
-                    pbp_res = st.session_state.pbp_results
-                    full_report += f"Lag AMU Used: {pbp_res['lag_amu']}\n"
-                    if st.session_state.pbp_cap_results:
-                        pcr_pbp = st.session_state.pbp_cap_results
-                        full_report += f"PBP Breakthrough Capacity: {pcr_pbp['cap_bt_pbp']:.4f} mmol/g\n"
-                        full_report += f"PBP Saturation Capacity: {pcr_pbp['cap_sat_pbp']:.4f} mmol/g\n"
-                    else:
-                        full_report += "PBP correction applied, but no capacity calculated.\n"
-                else:
-                    full_report += "PBP correction not performed.\n"
-                
-                st.markdown(f"<div class='report-box'><pre>{full_report}</pre></div>", unsafe_allow_html=True)
-                
-                st.download_button(
-                    label="📥 Download Full Text Report",
-                    data=full_report,
-                    file_name="complete_analysis_report.txt",
-                    mime="text/plain"
-                )
-
-        except Exception as e:
-            st.error(f"Processing Error: {e}")
-            st.exception(e)
+# ---- Lag correction
+res = resp = None
+usable = False
+with tab_lag:
+    if overshoot:
+        st.warning(f"{gas} rises above its feed level (roll-up). This correction is for the most strongly adsorbed "
+                   "gas, which rises once to a plateau. Choose that gas in the sidebar.")
+    elif step is None:
+        st.info("Add a lag source in the sidebar to see the correction.")
     else:
-        st.info("👋 Ready to process. Please upload a .dat file in the sidebar.")
-        st.image("https://plus.unsplash.com/premium_photo-1664303228186-a61e7dc91597?auto=format&fit=crop&q=80&w=1200", caption="Mass Spectrometer Breakthrough Visualization System")
+        try:
+            resp, res = run_correction(tuple(t_bed), tuple(c_bed), tuple(step[0]), tuple(step[1]),
+                                       mode == PURGE, float(t_bed[-1]))
+        except ValueError as exc:
+            st.error(f"The correction could not be made: {exc}")
+    if res is not None:
+        usable = res.blank_ok
+        if not usable:
+            st.error(f"**This lag source does not fit this run.** Even the best bed curve misses the data by "
+                     f"{res.rmse:.3f} (limit 0.030). The usual cause is a blank recorded on a different sampling line: "
+                     "a front cannot look sharper than the blank. Do not use the numbers below.")
+        m = st.columns(4)
+        m[0].metric("Corrected breakthrough", f"{res.front:.0f} s")
+        m[1].metric("Average lag", f"{resp.mean:.0f} s")
+        m[2].metric("Front width (5–95%)", f"{res.width:.0f} s" if res.width_resolved else "not resolved")
+        m[3].metric("Fit error (RMSE)", f"{res.rmse:.4f}")
+        f = chart("Time from MS start (s)" if mode == PURGE else "Time from valve opening (s)")
+        line(f, res.t, res.measured, "measured", BLUE)
+        line(f, res.t, res.outlet, "corrected (bed outlet)", ORANGE, width=3)
+        line(f, res.t, res.refit, "check: corrected + lag", INK, "dash", 1.5)
+        st.plotly_chart(f, width="stretch", key="corr")
+        st.caption("The dashed line should lie on the measured curve. For the corrected curve, time 0 is the feed start.")
+        if usable and not res.width_resolved:
+            st.info("The bed front is sharper than the analyser can show. Use the corrected curve for breakthrough time "
+                    "and capacity, not for fitting mass transfer coefficients.")
+        if mode == PURGE:
+            st.info("The helium lag includes any wait before gas starts to flow out of the bed, "
+                    "so the true breakthrough can be later than shown (about 10 s in a typical run).")
+        elif bed_valve == 0 or blank_valve == 0:
+            st.warning("A valve time is 0 s. If the valve opened after the MS started, enter that time in the sidebar: "
+                       "any error goes straight into the breakthrough time.")
 
-if __name__ == "__main__":
-    main()
+        mi, si = lc.isotonic(res.measured), lc.isotonic(step[1])
+        at = lambda t, c, v: lc.crossing_time(np.asarray(t), c, v)  # noqa: E731
+        pbp = apply_pbp_correction(res.t, mi, step[0], si + np.arange(len(si)) * 1e-12)
+        st.subheader("Compared with simpler methods")
+        st.dataframe(pd.DataFrame({
+            "Method": ["No correction (1% point)", "Subtract the 1% times", "Point by point (at 50%)", "This correction"],
+            "Breakthrough (s)": [at(res.t, mi, .01), at(res.t, mi, .01) - at(step[0], si, .01),
+                                 float(np.interp(.5, mi, pbp)), res.front]}).round(1),
+            hide_index=True, width="content")
+        with st.expander("Lag source curve"):
+            f = chart("Time (s)", "Fraction of the step", 320)
+            line(f, step[0], step[1], "lag source", ORANGE)
+            st.plotly_chart(f, width="stretch", key="step")
+
+# ---- Capacity
+cap = None
+with tab_cap:
+    if res is None:
+        st.info("Make the lag correction first.")
+    elif not usable:
+        st.error("No capacity is shown because the lag source does not fit this run.")
+    else:
+        c1, c2, c3, c4 = st.columns(4)
+        mass = c1.number_input("Adsorbent mass (g)", min_value=0.0, value=None, format="%.3f", placeholder="required")
+        flow = c2.number_input("Total feed flow (sccm)", min_value=0.0, value=None, placeholder="required")
+        frac = c3.number_input(f"Feed fraction of {short(gas)}", min_value=0.0,
+                               max_value=1.0, value=None, format="%.3f", placeholder="required, e.g. 0.80",
+                               help="Mole fraction in the total feed, including any helium.")
+        std = c4.selectbox("Flow controller standard", ["25 °C", "0 °C"],
+                           help="Reference temperature of sccm for your controller. 0 °C gives 9% more gas.")
+        void = 0.0
+        if st.checkbox("Subtract the gas held in the bed voids"):
+            v = st.columns(5)
+            args = [v[0].number_input("Bed diameter (cm)", value=2.5), v[1].number_input("Bed length (cm)", value=28.0),
+                    v[2].number_input("Total voidage", value=0.58, max_value=1.0,
+                                      help="Between particles + pores: Ei + (1 − Ei)·Ep"),
+                    v[3].number_input("Pressure (bar abs)", value=3.0), v[4].number_input("Temperature (°C)", value=30.0)]
+            void = lc.void_gas_mmol(*args, frac or 0.0)
+        if mass and flow and frac:
+            k25 = 298.15 if std.startswith("25") else 273.15
+            tb = res.time_at(.05)
+            area = float(np.trapezoid((1 - res.outlet)[res.t <= tb], res.t[res.t <= tb]))
+            cap = {"Breakthrough capacity (5%), mmol/g": lc.capacity(area, flow, frac, mass, k25, void),
+                   "Saturation capacity, mmol/g": lc.capacity(res.t_star, flow, frac, mass, k25, void)}
+            a, b = st.columns(2)
+            a.metric("Breakthrough capacity (at 5%)", f"{list(cap.values())[0]:.2f} mmol/g")
+            b.metric("Saturation capacity", f"{list(cap.values())[1]:.2f} mmol/g")
+            st.caption(f"Gas fed until t* = {res.t_star:.1f} s, divided by the mass"
+                       + (f", minus {void:.1f} mmol in the voids." if void else ". Gas in the voids is still included."))
+        else:
+            st.info("Enter mass, flow and feed fraction to get the capacity.")
+
+# ---- Curve models
+with tab_fit:
+    st.caption("These equations describe the measured curve, including the lag. Their parameters are not bed properties.")
+    a, b = st.columns([1, 3])
+    model = a.selectbox("Model", MODELS)
+    degree = a.number_input("Degree", 1, 6, 3) if model == "Polynomial" else 0
+    y_fit, report, err = fit_data(t_bed, c_bed, model_type=model, degree=degree)
+    if err or y_fit is None:
+        b.error(f"The fit failed: {err}")
+    else:
+        a.metric("R²", f"{report['R2']:.5f}")
+        f = chart()
+        line(f, t_bed, c_bed, "measured", BLUE)
+        line(f, t_bed, y_fit, model, INK, "dash")
+        b.plotly_chart(f, width="stretch", key="model")
+        st.code(report["Equation"], language=None)
+
+# ---- Export
+with tab_out:
+    if res is None:
+        st.info("Make the lag correction first.")
+    else:
+        rows = [("Bed run", bed_name), ("Gas", gas), ("Lag source", f"{mode}: {blank[4]}" if blank else mode),
+                ("Bed valve opening (s)", bed_valve if mode == BLANK else "not needed"),
+                ("Blank valve opening (s)", blank_valve if blank else "not needed"),
+                ("Baseline window (s)", "%.0f–%.0f" % b_win), ("Plateau window (s)", "%.0f–%.0f" % p_win),
+                ("Lag source suitable", "yes" if usable else "NO - do not use these results"),
+                ("Average lag (s)", round(resp.mean, 1)), ("Corrected breakthrough (s)", round(res.front, 1)),
+                ("t* (s)", round(res.t_star, 1)),
+                ("Front width 5-95% (s)", round(res.width, 1) if res.width_resolved else "not resolved"),
+                ("Fit error RMSE", round(res.rmse, 4))]
+        if cap:
+            rows += [("Mass (g)", mass), ("Total flow (sccm)", flow), ("Feed fraction", frac), ("sccm standard", std),
+                     ("Void gas subtracted (mmol)", round(void, 2))] + [(k, round(v, 3)) for k, v in cap.items()]
+        summary = pd.DataFrame(rows, columns=["Item", "Value"])
+        curves = pd.DataFrame({"Time (s)": res.t, "C/C0 measured": res.measured,
+                               "C/C0 corrected (bed outlet)": res.outlet, "Check: corrected + lag": res.refit})
+        st.dataframe(summary.astype(str), hide_index=True, width="stretch")
+        buf = io.BytesIO()
+        with pd.ExcelWriter(buf, engine="openpyxl") as w:
+            summary.to_excel(w, sheet_name="Summary", index=False)
+            curves.to_excel(w, sheet_name="Curves", index=False)
+        st.download_button("Download Excel file", buf.getvalue(), file_name=f"{bed_name.rsplit('.', 1)[0]}_corrected.xlsx",
+                           type="primary")
